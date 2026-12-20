@@ -1,86 +1,50 @@
-const express = require('express');
-const router = express.Router();
+const router = require('express').Router();
 const Comment = require('../models/comment');
-const config = require('../config/database');
+const handle = require('../lib/handle');
+const { requireLogin, isAdmin } = require('../lib/auth');
+const { text } = require('../lib/clean');
 
-//Register
-router.post('/postComment',(req,res,next)=>{
-    let newComment = new Comment({
-        title: req.body.title,
-        text: req.body.text,
-        username: req.body.username,
-        idUser: req.body.idUser,
-        idMovie: req.body.idMovie,
-        titleMovie: req.body.titleMovie,
+router.post('/postComment', requireLogin, handle(async (req, res) => {
+    const comment = {
+        title: text(req.body.title).trim(),
+        text: text(req.body.text, 5000).trim(),
+        username: req.user.username,
+        idUser: req.user.id,
+        idMovie: text(req.body.idMovie),
+        titleMovie: text(req.body.titleMovie),
         date: new Date()
-    });
+    };
+    if (!comment.title || !comment.text || !comment.idMovie) {
+        return res.json({ success: false, msg: 'Fill the title and the text' });
+    }
+    await Comment.create(comment);
+    res.json({ success: true, msg: 'Comment posted' });
+}));
 
-    Comment.addComment(newComment, (err,comment)=>{
-        if(err){
-            res.json({success:false,msg:"Failed to post the comment"});
-        }else{
-            res.json({success:true,msg:"Comment posted"});
-        }
-    })  
-});
+router.get('/comments', handle(async (req, res) => {
+    res.json({ success: true, comments: await Comment.find() });
+}));
 
-router.get('/comments',(req,res,next)=>{
-    Comment.getComments((err,comments)=>{
-        if(err) throw err;
-        if(!comments){
-            return res.json({success:false, msg: "Comments not found"});
-        }else{
-            return res.json({success:true, comments: comments});
-        }
-    });  
-});
+router.get('/commentsUser/:userId', handle(async (req, res) => {
+    res.json({ success: true, comments: await Comment.find({ idUser: req.params.userId }) });
+}));
 
-router.get('/commentsUser/:userId',(req,res,next)=>{
-    var userId = req.params.userId;
-    
-    Comment.getCommentsByUserId(userId, (err,comments)=>{
-        if(err) throw err;
-        if(!comments){
-            return res.json({success:false, msg: "Comments not found"});
-        }else{
-            return res.json({success:true, comments: comments});
-        }
-    });  
-});
+router.get('/commentsMovie/:idMovie', handle(async (req, res) => {
+    res.json({ success: true, comments: await Comment.find({ idMovie: req.params.idMovie }) });
+}));
 
-router.get('/commentsMovie/:idMovie',(req,res,next)=>{
-    var idMovie = req.params.idMovie;
-    
-    Comment.getCommentsByMovieId(idMovie, (err,comments)=>{
-        if(err) throw err;
-        if(!comments){
-            return res.json({success:false, msg: "Comments not found"});
-        }else{
-            return res.json({success:true, comments: comments});
-        }
-    });  
-});
+router.delete('/comment/:id', requireLogin, handle(async (req, res) => {
+    const comment = await Comment.findById(req.params.id);
+    if (!comment) return res.json({ success: false, msg: 'Comment not found' });
+    if (comment.idUser !== req.user.id && !isAdmin(req.user)) {
+        return res.status(403).json({ success: false, msg: 'Not allowed' });
+    }
+    await comment.deleteOne();
+    res.json({ success: true, msg: 'Comment deleted' });
+}));
 
-router.delete('/comment/:id',(req,res,next)=>{
-    var id = req.params.id;
-
-    Comment.deleteComment(id, (err)=>{
-        if(err){
-            return res.json({success:false, msg: "Comment not found"});
-        }else{
-            return res.json({success:true, msg: "Comment deleted"});
-        }
-    }); 
-});
-
-
-router.get('/stats',(req,res,next)=>{
-    Comment.getStats((err,resu)=>{
-        let resulats = {
-            numberComments: resu[0],
-        }
-        res.json(resulats);
-    });
-});
+router.get('/stats', handle(async (req, res) => {
+    res.json({ numberComments: await Comment.countDocuments() });
+}));
 
 module.exports = router;

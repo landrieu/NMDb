@@ -1,63 +1,50 @@
 const express = require('express');
-const path = require ('path');
-const bodyParser = require('body-parser');
-const cors = require('cors');
-const passport = require('passport');
-const mongoose =require('mongoose');
-const config =require('./config/database');
-var compression = require('compression');
+const mongoose = require('mongoose');
+const compression = require('compression');
+const config = require('./config/database');
 
-mongoose.connect(config.database, { useUnifiedTopology: true, useNewUrlParser: true });
-
-mongoose.connection.on('connected',()=>{
-    console.log("connected to DB");
-});
-
-mongoose.connection.on('error',(err)=>{
-    console.log("Error" + err);
+mongoose.set('strictQuery', true);
+mongoose.connection.on('connected', () => console.log('connected to DB'));
+mongoose.connection.on('error', (err) => console.log('Error ' + err.message));
+mongoose.connect(config.database).catch((err) => {
+    console.log('Could not connect to the DB: ' + err.message);
+    process.exit(1); // PM2 starts the app again
 });
 
 const app = express();
+const router = express.Router();
+const port = process.env.PORT || 8085;
 
-const users = require('./routes/users');
-const movies = require('./routes/movies');
-const comments = require('./routes/comments');  
-const ips = require('./routes/ips');
+app.disable('x-powered-by');
+router.use(compression());
+router.use(express.json({ limit: '200kb' }));
 
-//const port = process.env.PORT || 8080;
-const port = 3008;
-//Cors midlleware
-app.use(cors());
-app.enable('trust proxy');
-
-//app.use(compression());
-//Set Static Folder
-app.use(express.static(path.join(__dirname,'public')));
-
-//Body parser middleware
-app.use(bodyParser.json());
-
-app.use(passport.initialize());
-app.use(passport.session());
-
-require('./config/passport')(passport);
-
-app.use('/users',users);
-app.use('/movies',movies);
-app.use('/comments',comments);
-app.use('/ips',ips);
-
-//Index route
-app.get('/',(req,res) => {
-    res.send('Invalid Endpoint');
+// The answers depend on who is logged in, so nothing may keep a copy.
+router.use((req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
 });
 
-app.get('*',(req, res) => {
-    res.sendFile(path.join(__dirname, 'public/index.html'));
+router.use('/users', require('./routes/users'));
+router.use('/movies', require('./routes/movies'));
+router.use('/comments', require('./routes/comments'));
+router.use('/ips', require('./routes/ips'));
+
+router.get('/', (req, res) => res.send('Invalid Endpoint'));
+
+app.use('/nmdb/api/', router);
+
+// Errors end here, so a bad request can't stop the server.
+app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err.name === 'CastError' || err.name === 'ValidationError') {
+        return res.status(400).json({ success: false, msg: 'Invalid request' });
+    }
+    if (err.status && err.status < 500) {
+        return res.status(err.status).json({ success: false, msg: 'Invalid request' });
+    }
+    console.log(err);
+    res.status(500).json({ success: false, msg: 'Server error' });
 });
 
-//Start server
-app.listen(port, () =>{
-    console.log("Dir: " + __dirname);
-    console.log('Server started on port' + port);
-});
+app.listen(port, () => console.log('Server started on port ' + port));
