@@ -1,189 +1,132 @@
-const express = require('express');
-const router = express.Router();
+const router = require('express').Router();
 const Movie = require('../models/movie');
 const config = require('../config/database');
+const handle = require('../lib/handle');
+const fetchJson = require('../lib/fetchJson');
+const { requireLogin, requireAdmin, isAdmin } = require('../lib/auth');
+const { text, list } = require('../lib/clean');
 
-//Register
-router.post('/postMovie',(req,res,next)=>{
-    let newMovie = new Movie({
-        title: req.body.title,
-        director: req.body.director,
-        actors: req.body.actors,
-        location: req.body.location,
-        releaseDate: req.body.releaseDate,
-        budget: req.body.budget,
-        poster: req.body.poster,
-        plot: req.body.plot,
-        metascore: req.body.metascore,
-        imdbId: req.body.imdbId,
-        rating: -1,
-        nbVotes: 0
+const FIELDS = ['title', 'director', 'actors', 'location', 'releaseDate', 'budget', 'poster', 'plot', 'metascore', 'imdbId'];
+const OMDB = 'https://www.omdbapi.com/';
+const TMDB = 'https://api.themoviedb.org/3/';
+
+const asText = (value) => text(typeof value === 'number' ? String(value) : value, 5000);
+
+const movieFields = (body) => {
+    const movie = {};
+    FIELDS.forEach((field) => {
+        if (body[field] !== undefined) movie[field] = asText(body[field]);
     });
-    
-    if(newMovie.director === ""){
-        Movie.getMovieFromIMDb(req.body.imdbId, (data) =>{
-            newMovie.director = data.Director;
-            newMovie.actors = data.Actors;
-            newMovie.poster = data.Poster;
-            newMovie.location = data.Country;
-            newMovie.metascore = data.Metascore;
+    return movie;
+};
 
-            Movie.addMovie(newMovie, (err,movie)=>{
-                if(err){
-                    res.json({success:false,msg:"Failed to post the movie"});
-                }else{
-                    res.json({success:true,msg:"Movie posted"});
-                }
-            });
-        });
-    }else{
-        Movie.addMovie(newMovie, (err,movie)=>{
-        if(err){
-            res.json({success:false,msg:"Failed to post the movie"});
-        }else{
-            res.json({success:true,msg:"Movie posted"});
+const fromOMDb = (id) => fetchJson(OMDB, { i: id, apikey: config.OMDb_API_KEY, plot: 'full' });
+
+// What people add to a movie page: they can add and remove their own entries only.
+const mergeContent = (saved, sent, user) => [
+    ...saved.filter((entry) => entry.idUser !== user.id),
+    ...list(sent, 100)
+        .filter((entry) => entry.idUser === user.id)
+        .map((entry) => ({
+            title: text(entry.title),
+            content: text(entry.content, 10000),
+            idUser: user.id,
+            username: user.username,
+            date: text(entry.date, 40)
+        }))
+];
+
+// Ids go into the address of another site, so only letters and digits are allowed.
+router.param('id', (req, res, next, id) => {
+    if (/^[A-Za-z0-9]{1,30}$/.test(id)) return next();
+    res.status(400).json({ success: false, msg: 'Invalid request' });
+});
+
+router.post('/postMovie', requireLogin, handle(async (req, res) => {
+    const movie = { ...movieFields(req.body), rating: -1, nbVotes: 0 };
+    if (!movie.title) return res.json({ success: false, msg: 'Failed to post the movie' });
+    if (movie.director === '' && movie.imdbId) {
+        const data = await fromOMDb(movie.imdbId);
+        if (!data.error) {
+            movie.director = data.Director;
+            movie.actors = data.Actors;
+            movie.poster = data.Poster;
+            movie.location = data.Country;
+            movie.metascore = data.Metascore;
         }
-        });
     }
-});
+    await Movie.create(movie);
+    res.json({ success: true, msg: 'Movie posted' });
+}));
 
-router.put('/updateMovie/:id',(req,res,next)=>{
-    var id = req.params.id;
-    Movie.updateMovie(id, req.body, (err,re) =>{
-        if(err){
-            res.json({success: false});
-        }else{
-            res.json({success: true});
-        }
-    })
-});
-
-router.get('/movie/:title',(req,res,next)=>{
-    var title = req.params.title;
-    title = title.replace("_"," ");
-    
-    Movie.getMovieByTitle(title, (err,movie)=>{
-        if(err) throw err;
-        if(!movie){
-            return res.json({success:false, msg: "Movie not found"});
-        }else{
-            return res.json({success:true, movie: movie});
-        }
-    });  
-});
-
-router.delete('/deleteMovie/:id',(req,res,next)=>{
-   let id = req.params.id;
-    Movie.deleteMovie(id , (err)=>{
-        if(err){
-            return res.json({success:false, msg: "Movie hasn't been removed"});
-        }else{
-            return res.json({success:true, msg: "Movie has been removed"});
-        }
-    });  
-});
-
-router.get('/movies',(req,res,next)=>{
-   
-    Movie.getAllMovies( (err,movies)=>{
-        if(err) throw err;
-        if(!movies){
-            return res.json({success:false, msg: "Movies not found"});
-        }else{
-            return res.json({success:true, movies: movies});
-        }
-    });  
-});
-
-router.get('/movieById/:id',(req,res,next)=>{
-    Movie.getMovie(req.params.id, (err,movie)=>{
-        if(err) throw err;
-        if(!movie){
-            return res.json({success:false, msg: "Movie not found"});
-        }else{
-            return res.json({success:true, movie: movie});
-        }
-    });  
-});
-
-/******************API OMDb*******************/
-router.get('/movieFromIMDb/:id',(req,res,next)=>{
-    Movie.getMovieFromIMDb(req.params.id, (data) =>{
-        res.json(data);
+// The website sends the whole movie, also after a vote. Votes are counted from
+// the users' own ratings (lib/ratings.js), so the rating sent here is ignored.
+router.put('/updateMovie/:id', requireLogin, handle(async (req, res) => {
+    const movie = await Movie.findById(req.params.id);
+    if (!movie) return res.json({ success: false });
+    const changes = isAdmin(req.user) ? movieFields(req.body) : {};
+    ['contentAddedInfo', 'contentAddedSection'].forEach((field) => {
+        if (Array.isArray(req.body[field])) changes[field] = mergeContent(movie[field], req.body[field], req.user);
     });
-});
+    await Movie.updateOne({ _id: movie._id }, { $set: changes }, { runValidators: true });
+    res.json({ success: true });
+}));
 
-router.get('/searchFromIMDb',(req,res,next)=>{
-    
-    let param = {
-        search: req.query.search,
-        type: req.query.type,
-        year: req.query.year
-    }
-    Movie.searchMovieFromIMDb(param, (data) =>{
-        res.json(data);
-    });
-});
+router.delete('/deleteMovie/:id', requireAdmin, handle(async (req, res) => {
+    await Movie.deleteOne({ _id: req.params.id });
+    res.json({ success: true, msg: 'Movie has been removed' });
+}));
 
-/*****************API The Movie Db ***************/
-router.get('/movieFromTMDb/:id',(req,res,next)=>{
-    let param = {
-        id: req.params.id,
-        type: req.query.type
-    }
+router.get('/movie/:title', handle(async (req, res) => {
+    const movie = await Movie.findOne({ title: req.params.title.replace('_', ' ') });
+    res.json(movie ? { success: true, movie } : { success: false, msg: 'Movie not found' });
+}));
 
+router.get('/movies', handle(async (req, res) => {
+    res.json({ success: true, movies: await Movie.find().sort({ title: 1 }) });
+}));
 
-    Movie.getMovieFromTMDb(param, (data) =>{
-        res.json(data);
-    });
-});
+router.get('/movieById/:id', handle(async (req, res) => {
+    const movie = await Movie.findById(req.params.id);
+    res.json(movie ? { success: true, movie } : { success: false, msg: 'Movie not found' });
+}));
 
-router.get('/searchFromTMDb',(req,res,next)=>{
-    
-    let quer = req.query.query.split(' ').join('+');
+/****************** OMDb *******************/
+router.get('/movieFromIMDb/:id', handle(async (req, res) => {
+    res.json(await fromOMDb(req.params.id));
+}));
 
-    let param = {
-        query: quer,
-        year: req.query.year,
-        type: req.query.type
-    }
-    Movie.searchMovieFromTMDb(param, (data) =>{
-        res.json(data);
-    });
-});
-/***************************************/
-router.get('/videos/:id',(req,res,next)=>{
-    let id = req.params.id;
-    Movie.getVideosMovie(id, (data) =>{
-        res.json(data);
-    });
-});
+router.get('/searchFromIMDb', requireLogin, handle(async (req, res) => {
+    res.json(await fetchJson(OMDB, { s: text(req.query.search), apikey: config.OMDb_API_KEY }));
+}));
 
-router.get('/stats-1',(req,res,next)=>{
+/****************** TMDb *******************/
+const tmdbType = (type) => (type === 'series' ? 'tv' : 'movie');
 
-    Movie.getBestRating((err, bestRatingMovies) =>{
-        if(!err){
-            Movie.getMostRated((error, mostRatedMovies) =>{
-                if(!error){
-                    res.json({
-                        bestRatingMovies,
-                        mostRatedMovies
-                    })
-                }
-            });
-        }
-    });
-});
+router.get('/movieFromTMDb/:id', handle(async (req, res) => {
+    res.json(await fetchJson(TMDB + tmdbType(req.query.type) + '/' + req.params.id, { api_key: config.TMDb_API_KEY }));
+}));
 
-router.get('/stats',(req,res,next)=>{
-    Movie.getStats((err,resu)=>{
-        let resulats = {
-            bestRatingMovies: resu[0],
-            mostRatedMovies: resu[1],
-            numberMovies: resu[2]
-        }
-        res.json(resulats);
-    });
-});
+router.get('/searchFromTMDb', requireLogin, handle(async (req, res) => {
+    res.json(await fetchJson(TMDB + 'search/' + tmdbType(req.query.type), {
+        api_key: config.TMDb_API_KEY,
+        query: text(req.query.query),
+        year: /^\d{4}$/.test(req.query.year) ? req.query.year : undefined
+    }));
+}));
 
-module.exports = router; 
+router.get('/videos/:id', handle(async (req, res) => {
+    res.json(await fetchJson(TMDB + 'movie/' + req.params.id + '/videos', { api_key: config.TMDb_API_KEY }));
+}));
+
+/****************** Stats ******************/
+const top = (field) => Movie.find().sort({ [field]: -1 }).limit(5);
+
+router.get('/stats', handle(async (req, res) => {
+    const [bestRatingMovies, mostRatedMovies, numberMovies] = await Promise.all([
+        top('rating'), top('nbVotes'), Movie.countDocuments()
+    ]);
+    res.json({ bestRatingMovies, mostRatedMovies, numberMovies });
+}));
+
+module.exports = router;

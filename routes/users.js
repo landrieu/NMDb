@@ -1,277 +1,161 @@
-const express = require('express');
-const router = express.Router();
-const passport = require('passport');
-const jwt = require('jsonwebtoken');
+const router = require('express').Router();
+const bcrypt = require('bcryptjs');
 const User = require('../models/user');
-const config = require('../config/database');
+const handle = require('../lib/handle');
+const limit = require('../lib/limit');
+const updateRatings = require('../lib/ratings');
+const { requireLogin, requireSelf, logIn } = require('../lib/auth');
+const { text, likedMovies, ratedMovies } = require('../lib/clean');
 
+// What logged-in people can see of each other: no email, birth date or password.
+const PUBLIC_FIELDS = 'name username registrationDate lastConnection description likedMovies ratedMovies placesSeen placesToSee';
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-//Register
-router.post('/register', (req, res, next) => {
-    let newUser = new User({
-        name: req.body.name,
-        email: req.body.email,
-        username: req.body.username,
-        password: req.body.password,
+const failedLogins = limit(10, 15);
+const registrations = limit(20, 60);
+
+// Compared when the username doesn't exist, so both cases take as long.
+const NO_USER_HASH = bcrypt.hashSync('no such user', 10);
+
+const saveRatings = async (user, ratings) => {
+    const saved = await User.findOneAndUpdate({ _id: user._id }, { $set: { ratedMovies: ratings } });
+    await updateRatings(saved.ratedMovies, ratings);
+};
+
+const email = (value) => text(value).trim().toLowerCase();
+
+router.post('/register', handle(async (req, res) => {
+    const password = text(req.body.password, 1000);
+    const user = {
+        name: text(req.body.name, 100).trim(),
+        email: email(req.body.email),
+        username: text(req.body.username, 50).trim(),
         registrationDate: new Date(),
-        lastConnection: undefined,
         birthDate: null,
-        likedMovies: [],
-        ratedMovies: [],
-        placesToSee: [],
-        placesSeen: [],
-        description: "",
-        comments: []
-    });
+        description: ''
+    };
+    const failed = (msg) => res.json({ success: false, msg });
 
-    User.addUser(newUser, (err, user) => {
-        if (err) {
-            res.json({ success: false, msg: "Failed to register user" });
-        } else {
-            res.json({ success: true, msg: "User registered" });
-        }
-    })
-});
-
-//Authentication
-router.post('/authenticate', (req, res, next) => {
-
-    const username = req.body.username;
-    const password = req.body.password;
-
-    User.getUserByUsername(username, (err, user) => {
-        if (err) throw err;
-
-        if (!user) {
-            return res.json({ success: false, msg: "User not found" });
-        }
-
-        User.comparePassword(password, user.password, (err, isMatch) => {
-            if (err) throw err;
-            if (isMatch) {
-                const token = jwt.sign(user.toJSON(), config.secret, {
-                    expiresIn: 604800 //1 week
-                });
-
-                user.lastConnection = new Date();
-               
-                User.updateUser(user, user._id, (err)=>{
-                    if(err){
-                        console.log("err");
-                    }
-                });
-
-                res.json({
-                    success: true,
-                    token: 'JWT ' + token,
-                    user: {
-                        id: user._id,
-                        name: user.name,
-                        username: user.username,
-                        email: user.email
-                    }
-                });
-            } else {
-                return res.json({ succes: false, msg: "Wrong Password" });
-            }
-        })
-    })
-});
-
-router.get('/users', (req, res, next) => {
-    User.getUsers((err, users) =>{
-        res.json({users: users});
-    })
-});
-
-router.get('/profile', passport.authenticate('jwt', { session: false }), (req, res, next) => {
-    res.json({ user: req.user });
-});
-
-router.get('/user/:id', (req, res, next) => {
-    User.getUserById( req.params.id ,(err, user) => {
-        if (err) {
-            res.json({ success: false, msg: "Failed to get user" });
-        } else {
-            res.json(user);
-        }
-    });
-});
-
-router.get('/number', (req, res, next) => {
-    User.getNumberUsers((err, number) => {
-        if (err) {
-            res.json({ success: false, msg: "Failed to get number of users" });
-        } else {
-            res.json(number);
-        }
-    });
-});
-
-router.patch('/edit/addContentProfile/:id', (req, res, next) => {
-    let type = req.body.type;
-    let data = req.body;
-
-    User.getUserById(req.params.id, (err, user) => {
-        if (err) {
-            res.json({ success: false, msg: "Failed to add liked Movie" });
-        } else {
-            if (type === "likedMovie") {
-                let likedMovies = user.likedMovies;
-                let movie = {
-                    id: data.id,
-                    title: data.title,
-                }
-                likedMovies.push(movie);
-
-                let param = {
-                    likedMovies: likedMovies,
-                    userId: user.id
-                }
-
-                User.addLikedMovie(param, (err, count, status) => {
-                    if (err) {
-                        res.json({ success: false, msg: "Failed to add liked movie" });
-                    } else {
-                        res.json({ success: true, msg: "Liked movie added" });
-                    }
-                });
-
-            }
-            if (type === "ratedMovie") {
-                let ratedMovies = user.ratedMovies;
-                let movie = {
-                    id: data.id,
-                    title: data.title,
-                    rate: data.rate
-                }
-
-                ratedMovies.push(movie);
-
-                let param = {
-                    ratedMovies: ratedMovies,
-                    userId: user.id
-                }
-
-                User.addRatedMovie(param, (err, count, status) => {
-                    if (err) {
-                        res.json({ success: false, msg: "Failed to add rated movie" });
-                    } else {
-                        res.json({ success: true, msg: "Rated movie added" });
-                    }
-                });
-
-            }
-            if (type === "placesSeen") {
-
-            }
-            if (type === "placesToSee") {
-
-            }
-            //console.log(type);
-            // res.send(user);
-        }
-    });
-
-
-
-
-
-    /*User.editUser(newUser, (err,user)=>{
-        if(err){
-            res.json({success:false,msg:"Failed to edit user"});
-        }else{
-            res.json({success:true,msg:"User registered"});
-        }
-    })*/
-});
-
-router.patch('/edit/updateProfile/:id', (req, res, next) => {
-
-    let param = {
-        name: req.body.name,
-        email: req.body.email,
-        birthDate: req.body.birthDate,
-        description: req.body.description,
-        id: req.params.id
+    if (!user.username || !EMAIL.test(user.email)) return failed('Fill the fields');
+    if (password.length < 8 || Buffer.byteLength(password) > 72) {
+        return failed('The password needs at least 8 characters');
     }
-    User.updateProfile(param, (err, count, status) => {
-        if (err) {
-            res.json({ success: false, msg: "Failed to update profile" });
-        } else {
-            res.json({ success: true, msg: "Profile updated" });
-        }
-    });
-});
+    if (registrations.reached('all')) return failed('Too many new accounts, try again later');
+    registrations.add('all');
 
-router.patch('/edit/addPlace/:id', (req, res, next) => {
-
-    let id = req.params.id;
-
-    let param = {
-        timeStamp: req.body.timeStamp,
-        latitude: req.body.latitude,
-        longitude: req.body.longitude,
-        title: req.body.title,
-        seen: req.body.seen,
-        address: req.body.address
+    if (await User.exists({ $or: [{ username: user.username }, { email: user.email }] })) {
+        return failed('This username or email is already used');
     }
-
-    User.addPlace(param, id, (err, count, status) => {
-        if (err) {
-            res.json({ success: false, msg: "Failed to add place" });
-        } else {
-            res.json({ success: true, msg: "Place added" });
-        }
-    });
-});
-
-router.patch('/edit/deletePlace/:id', (req, res, next) => {
-
-    let id = req.params.id;
-
-    let param = {
-        timeStamp: req.body.timeStamp,
-        type: req.body.type
+    user.password = await bcrypt.hash(password, 10);
+    try {
+        await User.create(user);
+    } catch (err) {
+        if (err.code === 11000) return failed('This username or email is already used');
+        throw err;
     }
+    res.json({ success: true, msg: 'User registered' });
+}));
 
-    User.deletePlace(param, id, (err, count, status) => {
-        if (err) {
-            res.json({ success: false, msg: "Failed to delete place" });
-        } else {
-            res.json({ success: true, msg: "Place deleted" });
-        }
-    });
-});
+router.post('/authenticate', handle(async (req, res) => {
+    const username = text(req.body.username, 50).trim();
+    const password = text(req.body.password, 1000);
 
-router.put('/user/:id', (req, res, next) => {
-    let id = req.params.id;
-
-    let user = {
-        _id: req.body._id,
-        name: req.body.name,
-        email: req.body.email,
-        username: req.body.username,
-        password: req.body.password,
-        registrationDate: req.body.registrationDate,
-        birthDate: req.body.birthDate,
-        likedMovies: req.body.likedMovies,
-        ratedMovies: req.body.ratedMovies,
-        placesToSee: req.body.placesToSee,
-        placesSeen: req.body.placesSeen,
-        description: req.body.description,
+    if (failedLogins.reached(username)) {
+        return res.json({ success: false, msg: 'Too many attempts, try again in 15 minutes' });
     }
+    const user = username ? await User.findOne({ username }) : null;
+    const isMatch = await bcrypt.compare(password, user ? user.password : NO_USER_HASH);
+    if (!user || !isMatch) {
+        failedLogins.add(username);
+        return res.json({ success: false, msg: 'Wrong username or password' });
+    }
+    failedLogins.clear(username);
+    await User.updateOne({ _id: user._id }, { $set: { lastConnection: new Date() } });
 
-    User.updateUser(user, id, (err, count, status) => {
-        if (err) {
-            res.json({ success: false, msg: "Failed to update the user" });
-        } else {
-            res.json({ success: true, msg: "User updated" });
-        }
+    res.json({
+        success: true,
+        token: 'JWT ' + logIn(res, user),
+        user: { id: user._id, name: user.name, username: user.username, email: user.email }
     });
-});
+}));
 
+router.get('/users', requireLogin, handle(async (req, res) => {
+    res.json({ users: await User.find().select(PUBLIC_FIELDS) });
+}));
 
+router.get('/profile', requireLogin, (req, res) => res.json({ user: req.user }));
 
+router.get('/user/:id', requireLogin, handle(async (req, res) => {
+    res.json(await User.findById(req.params.id).select(PUBLIC_FIELDS));
+}));
+
+router.get('/number', handle(async (req, res) => {
+    res.json(await User.countDocuments());
+}));
+
+router.patch('/edit/addContentProfile/:id', requireSelf, handle(async (req, res) => {
+    if (req.body.type === 'likedMovie') {
+        const liked = likedMovies([...req.user.likedMovies, req.body]);
+        await User.updateOne({ _id: req.user._id }, { $set: { likedMovies: liked } });
+        return res.json({ success: true, msg: 'Liked movie added' });
+    }
+    if (req.body.type === 'ratedMovie') {
+        await saveRatings(req.user, ratedMovies([...req.user.ratedMovies, req.body]));
+        return res.json({ success: true, msg: 'Rated movie added' });
+    }
+    res.status(400).json({ success: false, msg: 'Invalid request' });
+}));
+
+router.patch('/edit/updateProfile/:id', requireSelf, handle(async (req, res) => {
+    const changes = {
+        name: text(req.body.name, 100).trim(),
+        email: email(req.body.email),
+        birthDate: text(req.body.birthDate, 40) || null,
+        description: text(req.body.description, 5000)
+    };
+    if (!EMAIL.test(changes.email)) return res.json({ success: false, msg: 'Failed to update profile' });
+    try {
+        await User.updateOne({ _id: req.user._id }, { $set: changes });
+    } catch (err) {
+        if (err.code === 11000) return res.json({ success: false, msg: 'This email is already used' });
+        throw err;
+    }
+    res.json({ success: true, msg: 'Profile updated' });
+}));
+
+router.patch('/edit/addPlace/:id', requireSelf, handle(async (req, res) => {
+    const field = req.body.seen === false ? 'placesToSee' : 'placesSeen';
+    const place = {
+        timeStamp: typeof req.body.timeStamp === 'number' ? req.body.timeStamp : text(req.body.timeStamp, 40),
+        longitude: Number(req.body.longitude),
+        latitude: Number(req.body.latitude),
+        title: text(req.body.title),
+        address: text(req.body.address)
+    };
+    if (Number.isNaN(place.longitude) || Number.isNaN(place.latitude)) {
+        return res.json({ success: false, msg: 'Failed to add place' });
+    }
+    await User.updateOne({ _id: req.user._id }, { $push: { [field]: { $each: [place], $slice: -1000 } } });
+    res.json({ success: true, msg: 'Place added' });
+}));
+
+router.patch('/edit/deletePlace/:id', requireSelf, handle(async (req, res) => {
+    const field = req.body.type === 'Seen' ? 'placesSeen' : 'placesToSee';
+    const timeStamp = typeof req.body.timeStamp === 'number' ? req.body.timeStamp : text(req.body.timeStamp, 40);
+    await User.updateOne({ _id: req.user._id }, { $pull: { [field]: { timeStamp } } });
+    res.json({ success: true, msg: 'Place deleted' });
+}));
+
+// The website uses this for likes and ratings, and sends the whole profile.
+// The other fields have their own addresses above.
+router.put('/user/:id', requireSelf, handle(async (req, res) => {
+    if (Array.isArray(req.body.likedMovies)) {
+        await User.updateOne({ _id: req.user._id }, { $set: { likedMovies: likedMovies(req.body.likedMovies) } });
+    }
+    if (Array.isArray(req.body.ratedMovies)) {
+        await saveRatings(req.user, ratedMovies(req.body.ratedMovies));
+    }
+    res.json({ success: true, msg: 'User updated' });
+}));
 
 module.exports = router;
